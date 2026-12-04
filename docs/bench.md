@@ -405,9 +405,12 @@ tree termination, the drain grace, and the trial-level `setup_timeout` /
 `setup_interrupted` / `interrupted` records with no agent launch, censored
 grading and workspace cleanup). The descendant fixtures run identically on every
 platform the CI matrix builds — the success-path one asserts containment
-(partial capture labelled truncated, a prompt return, a self-terminating
-survivor) rather than per-platform killing, because that is what the code
-actually guarantees everywhere. A descendant that escapes the process group
+(partial capture labelled truncated, a self-terminating survivor, and a prompt
+return **timed from the child's own exit** rather than from the spawn, because
+how long `sh`/`cmd` takes to start a fixture differs by seconds between Linux,
+macOS and Windows CI and would otherwise be what the bound measures) rather than
+per-platform killing, because that is what the code actually guarantees
+everywhere. A descendant that escapes the process group
 entirely can only be constructed on Linux (`setsid`), so that one case is
 Linux-only.
 

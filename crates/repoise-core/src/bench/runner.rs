@@ -2800,6 +2800,12 @@ mod tests {
     /// A setup child that *finishes* while a descendant keeps its pipes open for
     /// a few more seconds. The descendant is deliberately short-lived: nothing
     /// terminates it (see `kill_setup_tree`), so the fixture has to end by itself.
+    ///
+    /// Its last statement touches `exiting.txt` so the test can time the drain
+    /// from the child's exit instead of from the spawn: how long `sh`/`cmd` takes
+    /// to reach that last statement varies by seconds across runners and would
+    /// otherwise dominate the measurement. It leaves no `ping`/`sleep` in the
+    /// measured path at all.
     fn finishes_with_heartbeat_fixture(dir: &Path) -> PathBuf {
         let heartbeat = heartbeat_fixture_ticks(
             dir,
@@ -2810,8 +2816,13 @@ mod tests {
         write_fixture(
             dir,
             "finishes-with-heartbeat",
-            &format!("'{}' & echo setup-child-ready\n", heartbeat.display()),
-            "start \"\" /b cmd /c \"%~dp0tickshort.bat\"\r\necho setup-child-ready\r\n",
+            &format!(
+                "'{}' & echo setup-child-ready\n: > '{}/exiting.txt'\n",
+                heartbeat.display(),
+                dir.display()
+            ),
+            "start \"\" /b cmd /c \"%~dp0tickshort.bat\"\r\necho setup-child-ready\r\n\
+             type nul > \"%~dp0exiting.txt\"\r\n",
         )
     }
 
@@ -2959,18 +2970,30 @@ mod tests {
     /// capture labelled truncated, and a descendant that ends with its own
     /// bounded lifetime — and the fixture is built to that contract so a
     /// documented containment gap cannot turn into a leaked process.
+    ///
+    /// The drain is timed from the child's own last statement (the fixture's
+    /// `exiting.txt`), not from before the fixture started: measured from the
+    /// spawn, `elapsed` mostly measures how fast this runner starts `sh`/`cmd`,
+    /// which differs by seconds between Linux, macOS and Windows CI and says
+    /// nothing about the wait under test. A 3 s budget timed that way measured
+    /// 3.05 s on windows-2025 for reasons unrelated to the drain.
     #[test]
     fn setup_child_success_does_not_wait_for_a_lingering_descendant() {
         let dir = temp_dir_for("setup-tree-success");
         let fixture = finishes_with_heartbeat_fixture(&dir);
         let mut child = spawn_setup_child(&mut Command::new(&fixture)).expect("spawn");
+        let exiting = dir.join("exiting.txt");
+        assert!(
+            wait_until(|| exiting.is_file(), Duration::from_secs(20)),
+            "the setup child never reached its own exit"
+        );
         let started = Instant::now();
         let result = wait_setup_child(
             &mut child,
             Instant::now() + Duration::from_secs(60),
             &AtomicBool::new(false),
         );
-        let elapsed = started.elapsed();
+        let drain = started.elapsed();
         let done = result.expect("a finished child is a success");
         assert!(done.status.success());
         assert!(
@@ -2978,9 +3001,10 @@ mod tests {
             "the child's own output is still captured"
         );
         assert!(
-            elapsed < Duration::from_secs(3),
-            "a finished child must not pay the failure drain grace for its \
-             descendant's pipe (returned in {elapsed:?})"
+            drain < SETUP_SUCCESS_DRAIN + Duration::from_millis(1_500),
+            "measured from the child's exit, the success drain must stay near \
+             `SETUP_SUCCESS_DRAIN` and never grow towards the failure grace \
+             (returned in {drain:?})"
         );
         assert!(
             !done.output.drained,
