@@ -367,6 +367,17 @@ spawned*:
   terminal SIGINT reaches only the coordinator, which owns cancellation and
   terminates the tree within one poll interval.
 
+One platform difference is documented rather than papered over. A Unix process
+group exists while any of its members lives, so a descendant of an
+*already-finished* index child is still reachable there; `taskkill /T` has to
+start from a live process, so on Windows a descendant that outlives a
+*successful* build is contained but not terminated: the capture stays bounded,
+is recorded as truncated and the wait stays short. Reaching it would need a
+Windows job object, which is a much larger boundary than one `killpg` call, and
+`repoise index` forks nothing of its own, so the case needs a wrapper script to
+occur. Cancellation and timeout — where a stuck child actually lives — sweep
+while the direct child is unreaped and are terminated on both platforms.
+
 Both pipes are drained while the child runs, so a chatty child cannot
 deadlock a full pipe, and only the final 256 KiB tail is kept. Capture is
 never allowed to extend the bound: after the tree is terminated the drains
@@ -388,8 +399,10 @@ bench::runner` (bounded success, pipe drain, timeout and interrupt, descendant
 tree termination, the drain grace, and the trial-level `setup_timeout` /
 `setup_interrupted` / `interrupted` records with no agent launch, censored
 grading and workspace cleanup). The descendant fixtures run on every platform
-the CI matrix builds; a descendant that escapes the process group entirely
-can only be constructed on Linux (`setsid`), so that one case is Linux-only.
+the CI matrix builds; where the platforms genuinely differ (the success-path
+case above) the test asserts each platform's real guarantee instead of the
+nicer one. A descendant that escapes the process group entirely can only be
+constructed on Linux (`setsid`), so that one case is Linux-only.
 
 ## Server-side retrieval observation
 

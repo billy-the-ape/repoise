@@ -121,13 +121,17 @@ child end to end.
   reasons are unchanged (`setup_timeout` / `setup_interrupted` / `interrupted`)
   and the setup limit keeps its published meaning, so no suite, schema, report
   or manifest compatibility change is needed.
-- Offline tests: descendant-heartbeat fixtures now prove the tree dies on Unix
-  and Windows (bounded readiness handshake, ticks stop, the pipes reach EOF),
-  an escaping pipe holder proves the drain grace (Linux-only, `setsid`), and
-  trial-level tests prove the recorded facts — no agent launch, no adapter
-  directory, `agentMs` null, setup time never charged to the agent interval,
-  censored grading, and workspace removal. Fixtures are script files, so no
-  `cmd /c` quoting, `timeout.exe` stdin dependence or PowerShell use remains.
+- Offline tests: descendant-heartbeat fixtures now prove the tree dies on the
+  cancel and timeout paths on Unix and Windows (bounded readiness handshake,
+  ticks stop, the pipes reach EOF), an escaping pipe holder proves the drain
+  grace (Linux-only, `setsid`), and trial-level tests prove the recorded facts
+  — no agent launch, no adapter directory, `agentMs` null, setup time never
+  charged to the agent interval, censored grading, and workspace removal. The
+  success-path descendant case asserts each platform's real guarantee: EOF on
+  Unix, a bounded capture recorded as truncated on Windows, where
+  `taskkill /T` cannot reach a descendant of an already-reaped child.
+  Fixtures are script files, so no `cmd /c` quoting, `timeout.exe` stdin
+  dependence or PowerShell use remains.
 
 No new environment variables, settings, migrations or deployment actions.
 
