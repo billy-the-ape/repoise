@@ -93,6 +93,44 @@ descriptive statistics are untouched.
   decisions from the frozen manifest (verified by a rebuild regression
   test); run and rebuild verdicts match.
 
+### Bounded benchmark setup reaches the whole process tree
+
+`limits.setupWallClockMs` already bounded the per-trial index build, but the
+bound only reached the direct child and the output capture could block
+indefinitely: a descendant of the setup child (a wrapper script, a helper)
+survived the kill on Unix, kept the inherited stdout/stderr pipes open, and the
+reader joins then held the coordinator until that process exited — turning a
+bounded setup deadline into an unbounded wait. Setup cancellation now owns the
+child end to end.
+
+- The setup child is spawned as the leader of a new process group (safe std
+  `CommandExt::process_group`), so the kill reaches its tree with one
+  `killpg(2)` syscall on Unix and needs no helper binary (a minimal image can
+  no longer silently defeat the bound). Windows keeps the recorded-tree
+  `taskkill /T`, and std's own `Child::kill` still guarantees the direct child
+  dies when a sweep is unavailable. The group signal is sent while the child is
+  unreaped, so the process group is provably ours; descendants are reaped by
+  init. `libc` is now a Unix-only workspace dependency for that one call
+  (MIT/Apache-2.0, already in the lock through `fs2`).
+- The capture never joins its readers: after the tree is terminated the drains
+  get a fixed 5-second grace, and if a process outside the tree still holds a
+  pipe the bounded tail is returned and recorded as truncated. One escaped
+  process can no longer extend the setup deadline.
+- A setup child is never launched when the interrupt has already landed; the
+  trial records `setup_interrupted` with no setup work started. Recorded
+  reasons are unchanged (`setup_timeout` / `setup_interrupted` / `interrupted`)
+  and the setup limit keeps its published meaning, so no suite, schema, report
+  or manifest compatibility change is needed.
+- Offline tests: descendant-heartbeat fixtures now prove the tree dies on Unix
+  and Windows (bounded readiness handshake, ticks stop, the pipes reach EOF),
+  an escaping pipe holder proves the drain grace (Linux-only, `setsid`), and
+  trial-level tests prove the recorded facts — no agent launch, no adapter
+  directory, `agentMs` null, setup time never charged to the agent interval,
+  censored grading, and workspace removal. Fixtures are script files, so no
+  `cmd /c` quoting, `timeout.exe` stdin dependence or PowerShell use remains.
+
+No new environment variables, settings, migrations or deployment actions.
+
 ### VS Code operations extension (AP-07 first slice, development build)
 
 New `apps/vscode/` workspace package: a thin VS Code extension that

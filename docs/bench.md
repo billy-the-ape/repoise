@@ -197,8 +197,9 @@ Required fields: `id`, `root`, `tasks`, `conditions`, `adapter`, `profile`.
   `wallClockMs`: setup time is recorded in `setupMs`, never charged to
   `agentMs`, and the coordinator applies a 30-minute default (1800000 ms)
   when the suite omits it. The trial index child is owned (null stdin,
-  drained pipes, always reaped): on the setup bound or an interrupt it is
-  killed and reaped (its scope lock is released by the OS on death) and the
+  drained pipes, always reaped) and leads its own process group: on the setup
+  bound or an interrupt its whole process tree is terminated and the child is
+  reaped (the trial scope lock is released by the OS on death) and the
   trial is recorded as `infra_error` with reason `setup_timeout` (bound) or
   `setup_interrupted` (interrupt), and the run continues under the
   experiment budget. The effective `limits` group — including
@@ -292,7 +293,8 @@ randomized per task/repetition block with the recorded seed). Each trial:
 2. for `repoise` conditions, builds a trial-local index in the experiment
    cache (setup time is recorded separately from the agent interval and
    bounded by `limits.setupWallClockMs` — the index child is an owned
-   subprocess that is killed and reaped on the bound or an interrupt) and
+   subprocess whose whole process tree is terminated and reaped on the bound
+   or an interrupt) and
    launches a read-only `repoise mcp` server bound to the trial worktree
    (its env carries the trial cache plus the root config's embedding
    endpoint/API-key variables, so the server can serve hybrid search),
@@ -337,8 +339,9 @@ recorded `infra_error` with reason `setup_timeout`, an index build killed
 by an operator interrupt is recorded `infra_error` with reason
 `setup_interrupted`, and an interrupt that lands after setup but before the
 agent starts is recorded `infra_error` with reason `interrupted` (the agent
-is never launched and `agentMs` stays null). All setup diagnostics are
-size-bounded and secret-redacted.
+is never launched and `agentMs` stays null). A setup child is never even
+launched when the interrupt has already landed. All setup diagnostics are
+size-bounded, marked when truncated and secret-redacted.
 
 ### Setup subprocess boundary
 
@@ -346,19 +349,47 @@ Setup (worktree creation, the trial index build, guidance edits) runs
 outside the timed agent interval. The only setup step that can make
 unbounded provider network calls is the trial index build: it is an owned
 setup child (null stdin, drained stdout/stderr pipes, always reaped) waited
-with the `limits.setupWallClockMs` deadline and the run's interrupt state.
-On the bound or an interrupt its process is force-killed and reaped before
-the next step (the OS releases the trial scope lock it held on death), so
-neither an unattended run nor a pending SIGINT can be held open by a stuck
-setup child; captured diagnostics are bounded to the stream tail and known
-credential values are redacted. A setup timeout is a per-trial
-`infra_error`; the experiment continues under its existing budgets
+with the `limits.setupWallClockMs` deadline and the run's interrupt state
+(checked before the child is launched, so an interrupt that already landed
+starts no new setup work). On the bound or an interrupt its **whole process
+tree** is terminated before the next step, so neither an unattended run nor a
+pending SIGINT can be held open by a stuck setup child *or by anything it
+spawned*:
+
+- the child is spawned as the leader of a new process group, so Unix signals
+  the group with one `killpg(2)` call (no helper binary) and Windows walks the
+  recorded tree with `taskkill /T`; std's own `Child::kill` then guarantees
+  the direct child dies even where a tree sweep is unavailable;
+- the direct child is reaped, which releases the trial scope lock it held (the
+  OS drops a process's file locks on death), and its descendants are reaped by
+  init after the group signal;
+- because the setup child no longer shares the coordinator's process group, a
+  terminal SIGINT reaches only the coordinator, which owns cancellation and
+  terminates the tree within one poll interval.
+
+Both pipes are drained while the child runs, so a chatty child cannot
+deadlock a full pipe, and only the final 256 KiB tail is kept. Capture is
+never allowed to extend the bound: after the tree is terminated the drains
+get a fixed 5-second grace to reach EOF, and if a process outside the
+terminated tree still holds a pipe the partial tail is returned and marked
+truncated rather than joining a reader that cannot finish (one escaped process
+must never turn the bounded setup deadline into an unbounded wait). Captured
+diagnostics have known credential values redacted. A setup timeout is a
+per-trial `infra_error`; the experiment continues under its existing budgets
 (the experiment wall-time cap stays checked between trials). The remaining
 setup waits were audited and left without their own deadline in this
 build because they are local, non-network operations that fail fast:
 worktree create/remove and patch apply (`bench/workspace.rs`, local Git
 with non-blocking file locks), the per-trial drift re-check (local
 `git rev-parse`), and preflight's `node -v` probe.
+
+The process semantics are covered offline by `cargo test -p repoise-core --lib
+bench::runner` (bounded success, pipe drain, timeout and interrupt, descendant
+tree termination, the drain grace, and the trial-level `setup_timeout` /
+`setup_interrupted` / `interrupted` records with no agent launch, censored
+grading and workspace cleanup). The descendant fixtures run on every platform
+the CI matrix builds; a descendant that escapes the process group entirely
+can only be constructed on Linux (`setsid`), so that one case is Linux-only.
 
 ## Server-side retrieval observation
 
