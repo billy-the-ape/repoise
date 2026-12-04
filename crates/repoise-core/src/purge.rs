@@ -239,8 +239,6 @@ fn purge_all(cache: &CachePaths) -> Result<PurgeReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fs2::FileExt;
-    use std::fs::File;
     use std::sync::mpsc;
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -257,18 +255,25 @@ mod tests {
         fs::create_dir_all(root.join("repos/aaa/worktrees/ccc")).unwrap();
         let repos_root = root.join("repos");
         let owned_scope = repos_root.join("aaa/worktrees/bbb");
-        let lock_path = owned_scope.join("scope.lock");
 
-        // A concurrent process holds the owned scope's lock (barrier-synchronized).
+        // A concurrent writer owns the owned scope (barrier-synchronized). It
+        // takes the lease through the product's own scope lock rather than a
+        // hand-rolled `File` + flock, for two reasons: that is the contract the
+        // pass is actually supposed to honour, and a bare flock has no
+        // close-on-exec guarantee, so a child forked by an unrelated test
+        // running concurrently could inherit the descriptor and keep the scope
+        // locked after this holder exited - which reads as a stale lock that
+        // never clears.
         let ready = Arc::new(Barrier::new(2));
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let hold = Arc::clone(&ready);
-        let held_path = lock_path.clone();
+        let held_scope = owned_scope.clone();
         let holder = thread::spawn(move || {
-            let file = File::create(&held_path).unwrap();
-            file.try_lock_exclusive().unwrap();
+            let lease = crate::ownership::ScopeLock::acquire(&held_scope, "index")
+                .expect("the writer takes the scope lease");
             hold.wait();
             let _ = release_rx.recv();
+            drop(lease);
         });
         ready.wait();
 

@@ -7,8 +7,9 @@
 //! Node bridge: protocol enforcement, usage accounting and child-tree
 //! cleanup have one source of truth (the host). The coordinator adds
 //! external monotonic timing, cancellation, an outer watchdog, a bounded
-//! and cancellable setup interval (worktree + index, outside the timed
-//! agent interval; see `build_trial_index`) and the per-trial record.
+//! and cancellable setup interval whose owned child *and descendants* are
+//! terminated on the bound or an interrupt (worktree + index, outside the
+//! timed agent interval; see `build_trial_index`) and the per-trial record.
 //!
 //! Trial statuses: host statuses (`completed`, `cancelled`, `agent_error`,
 //! `adapter_error`, `budget_stop`, `timeout`, `protocol_error`) pass through
@@ -24,6 +25,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -52,6 +54,21 @@ const MAX_AUDIT_READ_BYTES: u64 = 16 * 1024 * 1024;
 /// keeps (the tail: the last progress/error lines of a stuck child are the
 /// useful diagnostics).
 const MAX_SETUP_DIAGNOSTIC_BYTES: u64 = 256 * 1024;
+/// Bound on how long the setup pipes are waited on for EOF after the setup
+/// child's tree has been terminated. Kept well above a poll interval so a
+/// healthy capture is never cut short, and short enough that the setup
+/// deadline stays finite when the wait would otherwise hang (see
+/// `collect_setup_output`).
+const SETUP_DRAIN_GRACE: Duration = Duration::from_secs(5);
+/// How often the setup capture is polled inside its drain grace.
+const SETUP_DRAIN_POLL: Duration = Duration::from_millis(50);
+/// Grace used when the setup child succeeded and its pipes still will not
+/// close. The result is already known and the success diagnostic is discarded,
+/// so waiting the full `SETUP_DRAIN_GRACE` would only tax the experiment: the
+/// truncated tail is reported after this much time instead. A descendant that
+/// outlived a *successful* build is contained for this long and never
+/// terminated, on every platform (see `kill_setup_tree` for why).
+const SETUP_SUCCESS_DRAIN: Duration = Duration::from_millis(750);
 /// The `schemaVersion` value of summarized audit documents and mode records.
 const AUDIT_SCHEMA_VERSION: u64 = 1;
 /// The `source` label of summarized audit documents and mode records.
@@ -1249,8 +1266,40 @@ struct SetupIndexFailure {
 #[derive(Debug)]
 struct SetupChild {
     status: ExitStatus,
+    output: SetupOutput,
+}
+
+/// The bounded stdout/stderr tail of one setup child plus whether both drains
+/// reached EOF. `drained: false` means a process outside the terminated setup
+/// tree still held a pipe when the capture was taken, so the streams are a
+/// partial tail and not the whole output.
+#[derive(Debug)]
+struct SetupOutput {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
+    drained: bool,
+}
+
+impl SetupOutput {
+    /// Renders the capture for a recorded trial diagnostic: the bounded tail
+    /// of both streams, explicitly marked when the drains never reached EOF.
+    fn diagnostic(&self) -> String {
+        let stdout = String::from_utf8_lossy(&self.stdout);
+        let stderr = String::from_utf8_lossy(&self.stderr);
+        let mut text = match (stdout.is_empty(), stderr.is_empty()) {
+            (true, true) => String::new(),
+            (false, true) => stdout.into_owned(),
+            (true, false) => stderr.into_owned(),
+            (false, false) => format!("stdout: {stdout}\nstderr: {stderr}"),
+        };
+        if !self.drained {
+            text.push_str(
+                " [truncated: the setup child's process tree was terminated \
+                 while something outside it still held the pipe]",
+            );
+        }
+        text
+    }
 }
 
 /// Why a bounded setup wait ended before its child exited. The child is
@@ -1265,11 +1314,85 @@ enum SetupChildFailure {
     Io(String),
 }
 
+/// Process-group ownership for the bounded setup child (Unix).
+///
+/// The workspace denies `unsafe_code`; this module is the repository's single
+/// documented exception (see `AGENTS.md`) and locally allows it for exactly
+/// one FFI call. Putting the setup child in its own process group is what
+/// makes the coordinator's bounded kill reach the child's whole tree: a
+/// descendant of the index build must never outlive the experiment's
+/// cancellation, and one that survived would also keep the inherited output
+/// pipes open and stall the capture. Group separation itself uses the safe
+/// std `CommandExt::process_group` (which std applies between `fork` and
+/// `exec`), so the only FFI the boundary needs is the group signal.
+#[cfg(unix)]
+mod setup_process_group {
+    #![allow(unsafe_code)]
+
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    /// Makes the setup child lead a new process group, so the process group id
+    /// equals the pid the kill path signals.
+    pub(super) fn lead_new_process_group(command: &mut Command) {
+        command.process_group(0);
+    }
+
+    /// Sends `SIGKILL` to the whole process group led by `pid`, reporting
+    /// whether the group existed.
+    ///
+    /// Safety: `pid` must be the pid of a child this process spawned through
+    /// [`lead_new_process_group`] and has not yet reaped, which makes it a
+    /// valid process group id belonging to that child's tree. The call passes
+    /// no pointers and touches no Rust runtime state; `libc::killpg` is
+    /// async-signal-safe and its return value is only read as a success flag.
+    pub(super) fn kill_group(pid: u32) -> bool {
+        let Ok(pgid) = i32::try_from(pid) else {
+            return false;
+        };
+        // Safety: `pgid` is the process group this process created for its own
+        // setup child, per the invariant documented above.
+        unsafe { libc::killpg(pgid, libc::SIGKILL) == 0 }
+    }
+}
+
+/// Best-effort termination of everything the setup child spawned.
+///
+/// Unix signals the setup child's own process group (one syscall, no helper
+/// binary); Windows walks the recorded tree with `taskkill /T`, matching the
+/// host bridge convention. `repoise index` forks nothing of its own — parsing
+/// and provider calls run in-process — so this exists for a descendant that
+/// outlived the index child (a wrapper script, a helper process), never for a
+/// broad process-name kill.
+///
+/// Invariant: **the direct child must be terminated but not yet reaped** when
+/// this runs, and `force_kill_setup_child` is its only caller. That is what
+/// makes the Unix target provably our own group (a group is only ever signalled
+/// while its leader still holds it), and on Windows it is what lets `taskkill
+/// /T` find the tree at all, since it walks from a live root. A group id can be
+/// recycled once its last member dies, so this function deliberately never
+/// signals after a reap: a descendant of an already-reaped child is therefore
+/// **not** terminated, on any platform, and the drain grace is the
+/// platform-independent backstop for the pipes it still holds.
+fn kill_setup_tree(pid: u32) {
+    #[cfg(unix)]
+    let _ = setup_process_group::kill_group(pid);
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .output();
+    #[cfg(not(any(unix, windows)))]
+    let _ = pid;
+}
+
 /// Spawns one owned setup child: null stdin and piped stdout/stderr that
-/// `wait_setup_child` always drains and reaps (normal exit, or force-kill
-/// at the deadline/interrupt), so no setup child can outlive the
-/// coordinator and a full pipe cannot deadlock the wait.
+/// `wait_setup_child` always drains and reaps (normal exit, or force-kill of
+/// its whole tree at the deadline/interrupt), so no setup child or descendant
+/// can outlive the coordinator and a full pipe cannot deadlock the wait. On
+/// Unix the child leads its own process group so the kill reaches its tree.
 fn spawn_setup_child(command: &mut Command) -> Result<Child, String> {
+    #[cfg(unix)]
+    setup_process_group::lead_new_process_group(command);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -1278,21 +1401,108 @@ fn spawn_setup_child(command: &mut Command) -> Result<Child, String> {
         .map_err(|err| err.to_string())
 }
 
+/// One setup pipe: the bounded tail a draining reader keeps, plus the
+/// reader's completion flag.
+#[derive(Default)]
+struct SetupPipe {
+    kept: Mutex<Vec<u8>>,
+    drained: AtomicBool,
+}
+
+impl SetupPipe {
+    /// Takes the bytes captured so far. Readers publish as they go, so a
+    /// waiter never has to join a reader to see the current tail (and never
+    /// blocks on a pipe something outside the tree still holds).
+    fn take(&self) -> Vec<u8> {
+        let mut kept = self.kept.lock().unwrap_or_else(|err| err.into_inner());
+        std::mem::take(&mut *kept)
+    }
+}
+
+fn pipes_drained(pipes: [&Arc<SetupPipe>; 2]) -> bool {
+    pipes.iter().all(|pipe| pipe.drained.load(Ordering::SeqCst))
+}
+
+/// Reads one setup pipe to EOF, keeping only the final
+/// `MAX_SETUP_DIAGNOSTIC_BYTES` bytes: the tail holds a stuck child's last
+/// progress/error lines, and unbounded capture is not acceptable for
+/// diagnostics that may be recorded into a trial. The tail is published as it
+/// is read and `drained` is set only at EOF, so a waiter can tell a closed
+/// pipe from one an escaped process still holds open.
+fn drain_setup_pipe(pipe: impl Read + Send + 'static, sink: Arc<SetupPipe>) {
+    let mut reader = BufReader::new(pipe);
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let mut kept = sink.kept.lock().unwrap_or_else(|err| err.into_inner());
+                kept.extend_from_slice(&chunk[..n]);
+                if kept.len() > MAX_SETUP_DIAGNOSTIC_BYTES as usize {
+                    let drop = kept.len() - MAX_SETUP_DIAGNOSTIC_BYTES as usize;
+                    kept.drain(..drop);
+                }
+            }
+        }
+    }
+    sink.drained.store(true, Ordering::SeqCst);
+}
+
+/// Collects a setup capture once its child is gone, giving both drains
+/// `grace` in total to reach EOF.
+///
+/// A terminated process tree closes every inherited pipe, so the drains finish
+/// within one poll. When they do not, a process outside the terminated tree
+/// still holds a pipe and nothing here can reach it (see `kill_setup_tree`), so
+/// the only honest outcomes are the grace and the truncated tail: the grace is
+/// never exceeded and never extended (a successful build passes the shorter
+/// `SETUP_SUCCESS_DRAIN`), and when it expires the partial capture is returned
+/// and marked truncated. Joining the readers instead would let a single escaped
+/// process turn the bounded setup deadline into an unbounded wait — the exact
+/// failure this wait exists to prevent. Any reader left running ends when its
+/// pipe closes.
+fn collect_setup_output(
+    stdout: &Arc<SetupPipe>,
+    stderr: &Arc<SetupPipe>,
+    grace: Duration,
+) -> SetupOutput {
+    let deadline = Instant::now() + grace;
+    let pipes = [stdout, stderr];
+    while !pipes_drained(pipes) && Instant::now() < deadline {
+        std::thread::sleep(SETUP_DRAIN_POLL);
+    }
+    SetupOutput {
+        stdout: stdout.take(),
+        stderr: stderr.take(),
+        drained: pipes_drained(pipes),
+    }
+}
+
 /// Bounded wait on an owned setup child: polls until the child exits, the
 /// setup deadline elapses, or the run is interrupted. On the deadline or an
-/// interrupt the child is force-killed and reaped before the failure is
-/// returned, so an unattended run can never hang in setup and the child's
-/// scope lock (the OS lock it held for the trial workspace) is released on
-/// death.
+/// interrupt the child's whole process tree is killed and the direct child is
+/// reaped before the failure is returned, so an unattended run can never hang
+/// in setup, no descendant can outlive the cancel, and the child's scope lock
+/// (the OS lock it held for the trial workspace) is released on death.
 fn wait_setup_child(
     child: &mut Child,
     deadline: Instant,
     interrupted: &AtomicBool,
-) -> Result<SetupChild, (SetupChildFailure, Vec<u8>)> {
+) -> Result<SetupChild, (SetupChildFailure, SetupOutput)> {
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");
-    let stdout_handle = std::thread::spawn(move || drain_bounded(stdout_pipe));
-    let stderr_handle = std::thread::spawn(move || drain_bounded(stderr_pipe));
+    let stdout = Arc::new(SetupPipe::default());
+    let stderr = Arc::new(SetupPipe::default());
+    // Deliberately detached readers: the capture is shared, so the wait stays
+    // bounded even when a pipe outlives the tree (see `collect_setup_output`).
+    std::thread::spawn({
+        let stdout = Arc::clone(&stdout);
+        move || drain_setup_pipe(stdout_pipe, stdout)
+    });
+    std::thread::spawn({
+        let stderr = Arc::clone(&stderr);
+        move || drain_setup_pipe(stderr_pipe, stderr)
+    });
     let wait = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Ok(status),
@@ -1309,64 +1519,45 @@ fn wait_setup_child(
     };
     match wait {
         Ok(status) => {
-            let stdout = stdout_handle.join().unwrap_or_default();
-            let stderr = stderr_handle.join().unwrap_or_default();
+            // A descendant may have outlived the child and still hold the
+            // inherited pipes, and it cannot be reached any more: the direct
+            // child is reaped, so its group is no longer provably ours. A
+            // successful build is not worth waiting for on that account — its
+            // result is known and its diagnostic discarded — so it drains only
+            // briefly and the tail is reported truncated.
+            let grace = if status.success() {
+                SETUP_SUCCESS_DRAIN
+            } else {
+                SETUP_DRAIN_GRACE
+            };
             Ok(SetupChild {
                 status,
-                stdout,
-                stderr,
+                output: collect_setup_output(&stdout, &stderr, grace),
             })
         }
         Err(failure) => {
             force_kill_setup_child(child);
-            // Killed: both pipes close and the drains finish. The partial
-            // stderr is returned for bounded diagnostics.
-            let stderr = stderr_handle.join().unwrap_or_default();
-            Err((failure, stderr))
+            // The tree is gone, so every pipe it held is closed and the drains
+            // finish; the (possibly partial) capture comes back for bounded
+            // diagnostics. No further tree kill here: the direct child has just
+            // been reaped, so its group is no longer provably ours.
+            let output = collect_setup_output(&stdout, &stderr, SETUP_DRAIN_GRACE);
+            Err((failure, output))
         }
     }
 }
 
-/// Reads one setup pipe to EOF, keeping only the final
-/// `MAX_SETUP_DIAGNOSTIC_BYTES` bytes: the tail holds a stuck child's last
-/// progress/error lines, and unbounded capture is not acceptable for
-/// diagnostics that may be recorded into a trial.
-fn drain_bounded(pipe: impl Read + Send + 'static) -> Vec<u8> {
-    let mut kept: Vec<u8> = Vec::new();
-    let mut reader = BufReader::new(pipe);
-    let mut chunk = [0u8; 8192];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                kept.extend_from_slice(&chunk[..n]);
-                if kept.len() > MAX_SETUP_DIAGNOSTIC_BYTES as usize {
-                    let drop = kept.len() - MAX_SETUP_DIAGNOSTIC_BYTES as usize;
-                    kept.drain(..drop);
-                }
-            }
-        }
-    }
-    kept
-}
-
-/// Force-kills an owned setup child and reaps it. The guaranteed kill is
-/// std's own (`Child::kill`: SIGKILL on Unix, TerminateProcess on Windows),
-/// which needs no helper binary — a minimal image without `kill`/procps or
-/// a denied `taskkill` can never turn the following `wait` into an
-/// unbounded block and silently defeat the setup deadline. On Windows the
-/// recorded-tree `taskkill /T` runs first as an extra step (matching the
-/// host bridge convention; std's kill only terminates the direct child).
-/// The setup child the coordinator spawns (`repoise index`) does no
-/// forking — parsing and provider calls run in-process — so no broad
-/// process-name kills are ever needed.
+/// Terminates an owned setup child's whole process tree and reaps the direct
+/// child. The tree sweep comes first, while the direct child is still
+/// unreaped and its process group is therefore provably still ours. The
+/// guaranteed kill is then std's own (`Child::kill`: SIGKILL on Unix,
+/// TerminateProcess on Windows), which needs no helper binary — a minimal
+/// image without `kill`/procps or a denied `taskkill` can never turn the
+/// following `wait` into an unbounded block and silently defeat the setup
+/// deadline. Only the direct child is reaped: descendants are reaped by the
+/// init process once the group signal takes them.
 fn force_kill_setup_child(child: &mut Child) {
-    if cfg!(windows) {
-        let pid = child.id();
-        let _ = Command::new("taskkill")
-            .args(["/F", "/T", "/PID", &pid.to_string()])
-            .output();
-    }
+    kill_setup_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1390,8 +1581,9 @@ fn redact_secret_values(text: &str, secrets: &[String]) -> String {
 /// cache directory is declared in the manifest). Setup is bounded by its
 /// own limit (`limits.setupWallClockMs`, default 30 minutes — separate
 /// from, and additive to, the agent `wallClockMs`) with the run's
-/// interrupt state checked while it runs: on the bound or an interrupt the
-/// owned child is killed and reaped and the failure carries a stable setup
+/// interrupt state checked before the child starts and while it runs: on
+/// the bound or an interrupt the owned child's whole process tree is killed
+/// and the direct child reaped, and the failure carries a stable setup
 /// reason (`setup_timeout` / `setup_interrupted`), never an agent timeout.
 fn build_trial_index(
     ctx: &RunContext,
@@ -1399,6 +1591,18 @@ fn build_trial_index(
     interrupted: &AtomicBool,
 ) -> Result<IndexInfo, SetupIndexFailure> {
     let started = Instant::now();
+    // An interrupt that already landed is never answered with new setup work:
+    // the child is not started at all (so it cannot spawn a tree to clean up),
+    // and the trial keeps the same stable setup reason as an interrupt that
+    // arrives while the child runs.
+    if interrupted.load(Ordering::SeqCst) {
+        return Err(SetupIndexFailure {
+            reason: "setup_interrupted",
+            detail: "the run was interrupted before index setup started; no setup \
+                     child was launched and no agent time was charged"
+                .to_string(),
+        });
+    }
     let setup_limit_ms = ctx
         .suite
         .limits
@@ -1440,21 +1644,22 @@ fn build_trial_index(
     };
     let child = match wait_setup_child(&mut child, deadline, interrupted) {
         Ok(child) => child,
-        Err((failure, stderr)) => {
-            let stderr = redact_secret_values(&String::from_utf8_lossy(&stderr), &secrets);
+        Err((failure, output)) => {
+            let detail = redact_secret_values(&output.diagnostic(), &secrets);
             return Err(match failure {
                 SetupChildFailure::Interrupted => SetupIndexFailure {
                     reason: "setup_interrupted",
                     detail: format!(
                         "the run was interrupted during index setup; the setup \
-                         child was killed and reaped: {stderr}"
+                         child's process tree was killed and the child reaped: {detail}"
                     ),
                 },
                 SetupChildFailure::TimedOut => SetupIndexFailure {
                     reason: "setup_timeout",
                     detail: format!(
                         "index setup exceeded the {setup_limit_ms} ms setup limit; \
-                         the setup child was killed and reaped: {stderr}"
+                         the setup child's process tree was killed and the child \
+                         reaped: {detail}"
                     ),
                 },
                 SetupChildFailure::Io(err) => SetupIndexFailure {
@@ -1465,16 +1670,16 @@ fn build_trial_index(
         }
     };
     if !child.status.success() {
-        let stderr = redact_secret_values(&String::from_utf8_lossy(&child.stderr), &secrets);
+        let detail = redact_secret_values(&child.output.diagnostic(), &secrets);
         return Err(SetupIndexFailure {
             reason: "index_build_failed",
             detail: format!(
-                "index exited {}: {stderr}",
+                "index exited {}: {detail}",
                 child.status.code().unwrap_or(-1)
             ),
         });
     }
-    let stdout = String::from_utf8_lossy(&child.stdout);
+    let stdout = String::from_utf8_lossy(&child.output.stdout);
     let value: Value = serde_json::from_str(stdout.trim())
         .or_else(|_| {
             stdout
@@ -2347,8 +2552,8 @@ mod tests {
     }
 
     /// A stalled setup child is killed and reaped at the setup deadline —
-    /// the bounded wait returns promptly (never at the 30 s child lifetime)
-    /// and the child is gone afterwards.
+    /// the bounded wait returns promptly (never at the 30 s child lifetime),
+    /// the child is gone afterwards, and both pipes reached EOF.
     #[test]
     fn setup_child_timeout_is_bounded_and_kills_the_child() {
         let mut child = spawn_setup_child(&mut stall_command()).expect("spawn");
@@ -2360,12 +2565,13 @@ mod tests {
         let started = Instant::now();
         let result = wait_setup_child(&mut child, deadline, &AtomicBool::new(false));
         let elapsed = started.elapsed();
-        let (failure, _stderr) = result.expect_err("the stalled child must time out");
+        let (failure, output) = result.expect_err("the stalled child must time out");
         assert_eq!(failure, SetupChildFailure::TimedOut);
         assert!(
             elapsed.as_millis() < 10_000,
             "the bounded wait returned in {elapsed:?} (the child stalls for 30 s)"
         );
+        assert!(output.drained, "a killed child must close its pipes");
         // Killed and reaped: on Unix the pid must be gone (a live or zombie
         // pid would still answer `kill -0`).
         #[cfg(not(windows))]
@@ -2395,12 +2601,13 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(60);
         let result = wait_setup_child(&mut child, deadline, &interrupted);
         let elapsed = started.elapsed();
-        let (failure, _stderr) = result.expect_err("the interrupt must stop the wait");
+        let (failure, output) = result.expect_err("the interrupt must stop the wait");
         assert_eq!(failure, SetupChildFailure::Interrupted);
         assert!(
             elapsed.as_millis() < 10_000,
             "the interrupted wait returned in {elapsed:?}"
         );
+        assert!(output.drained, "an interrupted child must close its pipes");
     }
 
     /// A child that fills the stdout pipe must not deadlock the wait (the
@@ -2423,13 +2630,14 @@ mod tests {
         );
         let done = result.expect("drained pipes must not deadlock the wait");
         assert!(done.status.success());
+        assert!(done.output.drained, "a finished child must close its pipes");
         assert_eq!(
-            done.stdout.len(),
+            done.output.stdout.len(),
             cap,
             "the capture must be exactly the bounded tail"
         );
         assert_eq!(
-            done.stdout.as_slice(),
+            done.output.stdout.as_slice(),
             &pattern[pattern.len() - cap..],
             "the kept bytes must be the tail of the stream"
         );
@@ -2451,9 +2659,465 @@ mod tests {
         )
         .expect("a quick exit must succeed");
         assert!(done.status.success());
-        assert_eq!(done.stdout.as_slice(), content);
-        assert!(done.stderr.is_empty());
+        assert!(done.output.drained);
+        assert_eq!(done.output.stdout.as_slice(), content);
+        assert!(done.output.stderr.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Polls `ready` until it holds or `timeout` elapses: the readiness
+    /// handshake the setup fixtures use instead of any fixed sleep.
+    fn wait_until(ready: impl Fn() -> bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if ready() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Fixture scripts exit immediately, doing nothing, under this variable.
+    /// It lets `write_fixture` confirm a script is actually executable before
+    /// a test starts timing anything (a parallel test binary forks on other
+    /// threads, and a forked child can briefly inherit a just-written script's
+    /// write handle, which makes the next exec fail with ETXTBSY).
+    const FIXTURE_PROBE_ENV: &str = "REPOISE_TEST_FIXTURE_PROBE";
+
+    /// Writes one fixture as a directly executable script. Every platform's
+    /// quoting and stdin quirks stay inside the script *file*: the tests spawn
+    /// the fixture itself, never a shell with an inline command line (`cmd /c`
+    /// mangles JSON, `timeout.exe` refuses redirected stdin, and PowerShell is
+    /// neither guaranteed fast nor guaranteed present).
+    fn write_fixture(dir: &Path, name: &str, unix_body: &str, windows_body: &str) -> PathBuf {
+        #[cfg(windows)]
+        let (path, body) = {
+            const PROBE: &str = "if \"%REPOISE_TEST_FIXTURE_PROBE%\"==\"1\" exit /b 0\r\n";
+            (
+                dir.join(format!("{name}.bat")),
+                format!("@echo off\r\n{PROBE}{windows_body}"),
+            )
+        };
+        #[cfg(not(windows))]
+        let (path, body) = {
+            const PROBE: &str = "if [ \"$REPOISE_TEST_FIXTURE_PROBE\" = 1 ]; then exit 0; fi\n";
+            (dir.join(name), format!("#!/bin/sh\n{PROBE}{unix_body}"))
+        };
+        // Each platform reads only its own body.
+        let _ = (unix_body, windows_body);
+        fs::write(&path, body).expect("fixture written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("fixture +x");
+        }
+        // Prove the fixture is executable before the caller starts measuring,
+        // with no side effects (the probe exits at the guard above).
+        for attempt in 0..50 {
+            let spawned = Command::new(&path)
+                .env(FIXTURE_PROBE_ENV, "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|mut probe| {
+                    let _ = probe.wait();
+                });
+            if spawned.is_ok() {
+                return path;
+            }
+            if attempt == 49 {
+                panic!("fixture {name} never became executable");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        path
+    }
+
+    /// The bounded heartbeat descendant: it appends a tick to `marker.txt`
+    /// (and echoes to stdout) once a second. The interval is a whole second
+    /// because that is all POSIX `sleep` accepts (macOS has no fractional
+    /// seconds), and it stays well inside the no-growth window. The tick count
+    /// is bounded so a survivor cannot outlive the test run: on Unix the group
+    /// kill takes it, and on Windows the kill only reaches it while the setup
+    /// child is still a live process, so the Windows fixture is short enough to
+    /// expire by itself while still outliving the drain grace.
+    fn heartbeat_fixture(dir: &Path) -> PathBuf {
+        heartbeat_fixture_ticks(dir, 60, 10, "tick")
+    }
+
+    /// The heartbeat descendant: one marker tick and one stdout line per second,
+    /// for at most `unix_ticks` (sh) / `windows_ticks` (cmd) ticks. The lifetime
+    /// is part of the fixture contract: the cancel/timeout cases need a heartbeat
+    /// that would outlive the kill unless the kill works, and the success case
+    /// needs one that ends by itself so a documented containment gap cannot
+    /// become a leaked process in the suite.
+    fn heartbeat_fixture_ticks(
+        dir: &Path,
+        unix_ticks: u32,
+        windows_ticks: u32,
+        name: &str,
+    ) -> PathBuf {
+        let marker = dir.join("marker.txt");
+        write_fixture(
+            dir,
+            name,
+            &format!(
+                "i=0\nwhile [ \"$i\" -lt {unix_ticks} ]; do printf 'tick\\n' >> '{marker}'; \
+                 printf 'tick\\n'; i=$((i+1)); sleep 1; done\n",
+                marker = marker.display()
+            ),
+            &format!(
+                "set /a n=0\r\n:loop\r\nset /a n+=1\r\nif %n% gtr {windows_ticks} exit /b 0\r\n\
+                 >>\"%~dp0marker.txt\" echo tick\r\necho tick\r\nping -n 2 127.0.0.1 >nul\r\ngoto loop\r\n"
+            ),
+        )
+    }
+
+    /// A setup child that never exits and leaves a **descendant** running: it
+    /// records readiness, launches the bounded heartbeat in the background (so
+    /// inherits the child's stdout pipe), then stalls for 30 s.
+    fn stalled_with_heartbeat_fixture(dir: &Path) -> PathBuf {
+        let heartbeat = heartbeat_fixture(dir);
+        write_fixture(
+            dir,
+            "stalled-with-heartbeat",
+            &format!(
+                ": > '{}'/ready.txt\n'{}' & echo $! > '{}'/heartbeat.pid\n\
+                 echo setup-child-ready\nsleep 30\n",
+                dir.display(),
+                heartbeat.display(),
+                dir.display()
+            ),
+            "type nul > \"%~dp0ready.txt\"\r\nstart \"\" /b cmd /c \"%~dp0tick.bat\"\r\n\
+             echo setup-child-ready\r\nping -n 31 127.0.0.1 >nul\r\n",
+        )
+    }
+
+    /// A setup child that *finishes* while a descendant keeps its pipes open for
+    /// a few more seconds. The descendant is deliberately short-lived: nothing
+    /// terminates it (see `kill_setup_tree`), so the fixture has to end by itself.
+    ///
+    /// Its last statement touches `exiting.txt` so the test can time the drain
+    /// from the child's exit instead of from the spawn: how long `sh`/`cmd` takes
+    /// to reach that last statement varies by seconds across runners and would
+    /// otherwise dominate the measurement. It leaves no `ping`/`sleep` in the
+    /// measured path at all.
+    fn finishes_with_heartbeat_fixture(dir: &Path) -> PathBuf {
+        let heartbeat = heartbeat_fixture_ticks(
+            dir,
+            SUCCESS_LINGERING_TICKS,
+            SUCCESS_LINGERING_TICKS,
+            "tickshort",
+        );
+        write_fixture(
+            dir,
+            "finishes-with-heartbeat",
+            &format!(
+                "'{}' & echo setup-child-ready\n: > '{}/exiting.txt'\n",
+                heartbeat.display(),
+                dir.display()
+            ),
+            "start \"\" /b cmd /c \"%~dp0tickshort.bat\"\r\necho setup-child-ready\r\n\
+             type nul > \"%~dp0exiting.txt\"\r\n",
+        )
+    }
+
+    /// Bytes written by the heartbeat descendant so far (0 before its tick).
+    fn heartbeat_ticks(dir: &Path) -> u64 {
+        fs::metadata(dir.join("marker.txt"))
+            .map(|meta| meta.len())
+            .unwrap_or(0)
+    }
+
+    /// The heartbeat descendant's recorded pid (its fixture writes it).
+    #[cfg(unix)]
+    fn heartbeat_pid(dir: &Path) -> u32 {
+        fs::read_to_string(dir.join("heartbeat.pid"))
+            .expect("the fixture records the heartbeat pid")
+            .trim()
+            .parse()
+            .expect("a numeric heartbeat pid")
+    }
+
+    /// Whether `pid` is gone. Test-only probe (the kill path itself signals
+    /// directly, with no helper binary); a live or zombie pid answers `kill -0`.
+    #[cfg(unix)]
+    fn process_gone(pid: u32) -> bool {
+        wait_until(
+            || {
+                Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .output()
+                    .map(|probe| !probe.status.success())
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(5),
+        )
+    }
+
+    /// A descendant that outlives the setup child must not survive the bounded
+    /// kill: the whole process tree is terminated, every inherited pipe closes
+    /// (the capture reaches EOF), and the heartbeat stops ticking.
+    #[test]
+    fn setup_child_timeout_terminates_the_whole_process_tree() {
+        let dir = temp_dir_for("setup-tree-timeout");
+        let fixture = stalled_with_heartbeat_fixture(&dir);
+        let mut child = spawn_setup_child(&mut Command::new(&fixture)).expect("spawn");
+        assert!(
+            wait_until(|| heartbeat_ticks(&dir) > 0, Duration::from_secs(20)),
+            "the heartbeat descendant never started"
+        );
+        #[cfg(unix)]
+        let heartbeat = heartbeat_pid(&dir);
+        let started = Instant::now();
+        let result = wait_setup_child(
+            &mut child,
+            started + Duration::from_millis(1_500),
+            &AtomicBool::new(false),
+        );
+        let elapsed = started.elapsed();
+        let (failure, output) =
+            result.expect_err("a stalled child with a live descendant must hit the bound");
+        assert_eq!(failure, SetupChildFailure::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the bound must be enforced promptly (returned in {elapsed:?})"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("setup-child-ready"),
+            "the child must have done real work before it stalled: {output:?}"
+        );
+        assert!(
+            output.drained,
+            "a terminated tree must close every inherited pipe: {output:?}"
+        );
+        let ticks = heartbeat_ticks(&dir);
+        std::thread::sleep(Duration::from_millis(2_500));
+        assert_eq!(
+            heartbeat_ticks(&dir),
+            ticks,
+            "the heartbeat descendant outlived the setup kill"
+        );
+        #[cfg(unix)]
+        assert!(
+            process_gone(heartbeat),
+            "descendant {heartbeat} survived the process-group kill"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An interrupt that lands while a descendant is running takes the whole
+    /// tree, not just the direct child, and returns promptly.
+    #[test]
+    fn setup_child_interrupt_terminates_the_whole_process_tree() {
+        let dir = temp_dir_for("setup-tree-interrupt");
+        let fixture = stalled_with_heartbeat_fixture(&dir);
+        let mut child = spawn_setup_child(&mut Command::new(&fixture)).expect("spawn");
+        assert!(
+            wait_until(|| heartbeat_ticks(&dir) > 0, Duration::from_secs(20)),
+            "the heartbeat descendant never started"
+        );
+        #[cfg(unix)]
+        let heartbeat = heartbeat_pid(&dir);
+        // The cancel already landed during setup: the very next poll ends the
+        // wait and terminates the tree.
+        let interrupted = AtomicBool::new(true);
+        let started = Instant::now();
+        let result = wait_setup_child(&mut child, started + Duration::from_secs(60), &interrupted);
+        let elapsed = started.elapsed();
+        let (failure, output) = result.expect_err("the interrupt must stop the wait");
+        assert_eq!(failure, SetupChildFailure::Interrupted);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the interrupt must be honoured promptly (returned in {elapsed:?})"
+        );
+        assert!(
+            output.drained,
+            "a terminated tree must close every inherited pipe: {output:?}"
+        );
+        let ticks = heartbeat_ticks(&dir);
+        std::thread::sleep(Duration::from_millis(2_500));
+        assert_eq!(
+            heartbeat_ticks(&dir),
+            ticks,
+            "the heartbeat descendant outlived the interrupt kill"
+        );
+        #[cfg(unix)]
+        assert!(
+            process_gone(heartbeat),
+            "descendant {heartbeat} survived the process-group kill"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Seconds a lingering descendant keeps ticking after a successful build;
+    /// comfortably longer than `SETUP_SUCCESS_DRAIN` and self-terminating.
+    const SUCCESS_LINGERING_TICKS: u32 = 6;
+
+    /// A setup child that finishes while a descendant still holds its pipes must
+    /// not decide when the capture ends: the wait returns on the success grace
+    /// and the capture admits what it could not read.
+    ///
+    /// Nothing terminates that descendant, **on either platform**: the direct
+    /// child is already reaped, so its Unix process group is no longer provably
+    /// ours (signalling it would mean betting on an unrecycled pid) and Windows'
+    /// `taskkill /T` could not find the tree at all. So the guarantee is the same
+    /// everywhere — a prompt return bounded by `SETUP_SUCCESS_DRAIN`, a partial
+    /// capture labelled truncated, and a descendant that ends with its own
+    /// bounded lifetime — and the fixture is built to that contract so a
+    /// documented containment gap cannot turn into a leaked process.
+    ///
+    /// The drain is timed from the child's own last statement (the fixture's
+    /// `exiting.txt`), not from before the fixture started: measured from the
+    /// spawn, `elapsed` mostly measures how fast this runner starts `sh`/`cmd`,
+    /// which differs by seconds between Linux, macOS and Windows CI and says
+    /// nothing about the wait under test. A 3 s budget timed that way measured
+    /// 3.05 s on windows-2025 for reasons unrelated to the drain.
+    #[test]
+    fn setup_child_success_does_not_wait_for_a_lingering_descendant() {
+        let dir = temp_dir_for("setup-tree-success");
+        let fixture = finishes_with_heartbeat_fixture(&dir);
+        let mut child = spawn_setup_child(&mut Command::new(&fixture)).expect("spawn");
+        let exiting = dir.join("exiting.txt");
+        assert!(
+            wait_until(|| exiting.is_file(), Duration::from_secs(20)),
+            "the setup child never reached its own exit"
+        );
+        let started = Instant::now();
+        let result = wait_setup_child(
+            &mut child,
+            Instant::now() + Duration::from_secs(60),
+            &AtomicBool::new(false),
+        );
+        let drain = started.elapsed();
+        let done = result.expect("a finished child is a success");
+        assert!(done.status.success());
+        assert!(
+            String::from_utf8_lossy(&done.output.stdout).contains("setup-child-ready"),
+            "the child's own output is still captured"
+        );
+        assert!(
+            drain < SETUP_SUCCESS_DRAIN + Duration::from_millis(1_500),
+            "measured from the child's exit, the success drain must stay near \
+             `SETUP_SUCCESS_DRAIN` and never grow towards the failure grace \
+             (returned in {drain:?})"
+        );
+        assert!(
+            !done.output.drained,
+            "the descendant holds the pipes here, so the capture must be reported \
+             partial (captured {} bytes)",
+            done.output.stdout.len()
+        );
+        assert!(
+            done.output.diagnostic().contains("truncated"),
+            "a partial capture must be recorded as partial"
+        );
+        // Containment, not termination: the survivor must stop with its own
+        // bounded lifetime, never with the trial.
+        let mut plateau = false;
+        let mut previous = heartbeat_ticks(&dir);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1_500));
+            let now = heartbeat_ticks(&dir);
+            if now == previous {
+                plateau = true;
+                break;
+            }
+            previous = now;
+        }
+        assert!(
+            plateau,
+            "the lingering descendant never stopped ticking ({} bytes so far)",
+            heartbeat_ticks(&dir)
+        );
+        assert!(
+            heartbeat_ticks(&dir) < u64::from(SUCCESS_LINGERING_TICKS) * 16,
+            "the fixture is bounded, so a much larger marker means the descendant \
+             outlived its own lifetime ({} bytes)",
+            heartbeat_ticks(&dir)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A pipe holder that *escapes* the process group must still not unbound
+    /// the setup wait: the capture is taken at the drain grace and marked
+    /// truncated instead of joining a reader that cannot finish. This is what
+    /// keeps the setup bound independent of the kill's effectiveness.
+    ///
+    /// Linux-only: the fixture escapes with `setsid`, and it is skipped when
+    /// the tool is unavailable rather than failing on an environment detail.
+    /// The escaping holder is always killed by the test.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn setup_child_capture_stays_bounded_when_a_pipe_holder_escapes_the_tree() {
+        let dir = temp_dir_for("setup-escaped-pipe");
+        let escaped_pid = dir.join("escaped.pid");
+        let holder = write_fixture(
+            &dir,
+            "escape",
+            &format!(
+                "setsid --fork sh -c 'echo $$ > \"{pid}\"; printf hold; exec sleep 20' &\n\
+                 sleep 30\n",
+                pid = escaped_pid.display()
+            ),
+            "remark\r\n",
+        );
+        let mut child = spawn_setup_child(&mut Command::new(&holder)).expect("spawn");
+        let direct_child = child.id();
+        let recorded = wait_until(
+            || fs::metadata(&escaped_pid).is_ok(),
+            Duration::from_secs(10),
+        );
+        if !recorded {
+            eprintln!("skip: `setsid --fork` is unavailable, no pipe holder could escape");
+            force_kill_setup_child(&mut child);
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let escaped: u32 = fs::read_to_string(&escaped_pid)
+            .expect("escaped pid")
+            .trim()
+            .parse()
+            .expect("a numeric pid");
+        assert_ne!(
+            escaped, direct_child,
+            "the fixture must record the escaped holder's own pid, not the setup child's"
+        );
+        let started = Instant::now();
+        let result = wait_setup_child(
+            &mut child,
+            started + Duration::from_millis(500),
+            &AtomicBool::new(false),
+        );
+        let elapsed = started.elapsed();
+        let (failure, output) = result.expect_err("the stalled child must hit the bound");
+        assert_eq!(failure, SetupChildFailure::TimedOut);
+        assert!(
+            !output.drained,
+            "an escaped pipe holder keeps the stream open: {output:?}"
+        );
+        assert!(
+            elapsed < SETUP_DRAIN_GRACE + Duration::from_millis(500) + Duration::from_secs(3),
+            "the wait must stop at the drain grace, not at the holder's lifetime \
+             (returned in {elapsed:?})"
+        );
+        let diagnostic = output.diagnostic();
+        assert!(
+            diagnostic.contains("truncated"),
+            "a partial capture must say so: {diagnostic}"
+        );
+        // Leave nothing behind: the escaped holder is outside every tree the
+        // coordinator owns, so the test reaps it itself.
+        let _ = Command::new("kill")
+            .args(["-KILL", &escaped.to_string()])
+            .output();
+        assert!(process_gone(escaped), "escaped holder {escaped} leaked");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Known secret values are removed from captured setup diagnostics
@@ -2467,5 +3131,432 @@ mod tests {
             "error calling provider with key [REDACTED] then again [REDACTED]"
         );
         assert_eq!(redact_secret_values("plain text", &[]), "plain text");
+    }
+
+    // --- Bounded, cancellable setup through `run_trial` -------------------
+
+    /// A committed one-file git repository, as the trial runner's frozen
+    /// snapshot source; returns its revision. Configuration is isolated so a
+    /// developer's global git config can't change the fixture.
+    fn make_git_repo(root: &Path) -> String {
+        let empty_config = root.join("empty-gitconfig");
+        fs::write(&empty_config, "").expect("empty git config");
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &empty_config)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "bench-test@example.com"]);
+        git(&["config", "user.name", "bench-test"]);
+        fs::write(root.join("README.md"), "hello\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "initial"]);
+        let head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .output()
+            .expect("git rev-parse");
+        assert!(head.status.success());
+        String::from_utf8_lossy(&head.stdout).trim().to_string()
+    }
+
+    /// A one-task, one-condition suite. `retrieval_mode` decides whether setup
+    /// builds a trial index at all; `setup_wall_ms` is the setup bound under
+    /// test. The task declares a deterministic evaluator, so a grading record
+    /// can only be `fail` or censored — never merely "no evaluator".
+    fn test_suite(root: &Path, retrieval_mode: &str, setup_wall_ms: Option<u64>) -> Suite {
+        let mut value = serde_json::json!({
+            "id": "exp-setup-test",
+            "root": root.to_string_lossy().into_owned(),
+            "tasks": [{
+                "id": "task-a",
+                "prompt": "do it",
+                "evaluator": {
+                    "method": "deterministic",
+                    "checks": [{ "id": "c1", "type": "containsAll", "values": ["never"] }]
+                }
+            }],
+            "conditions": [{
+                "id": "cond",
+                "retrievalMode": retrieval_mode,
+                "searchMode": if retrieval_mode == "repoise" { Some("lexical") } else { None }
+            }],
+            "adapter": { "executable": "node" },
+            "profile": { "harness": { "name": "fake" } }
+        });
+        if let Some(ms) = setup_wall_ms {
+            value["limits"]["setupWallClockMs"] = serde_json::json!(ms);
+        }
+        let suite: Suite = serde_json::from_value(value).expect("valid test suite");
+        suite.validate().expect("validated test suite");
+        suite
+    }
+
+    /// A `StatusView` that the code under test never reads: the setup-failure
+    /// path records the trial before anything consults preflight status.
+    fn unused_status_view(root: &Path) -> crate::status::StatusView {
+        crate::status::StatusView {
+            version: "test".into(),
+            config: crate::status::StatusConfig {
+                file: None,
+                problems: vec![],
+            },
+            scope: crate::status::StatusScope {
+                adapter: "git".into(),
+                root: root.to_path_buf(),
+                mode: "committed".into(),
+                repo_id: "test-repo".into(),
+                worktree_id: "test-worktree".into(),
+                remote_identity: None,
+            },
+            snapshot: crate::status::StatusSnapshot {
+                snapshot_id: "test-snapshot".into(),
+                revision: None,
+                branch: None,
+                mode: "committed".into(),
+                manifest_hash: "test-manifest".into(),
+                dirty_digest: None,
+                dirty_count: 0,
+            },
+            index: None,
+            history_lane: None,
+            freshness: crate::status::StatusFreshness {
+                status: "fresh".into(),
+                reasons: vec![],
+                snapshot_id: "test-snapshot".into(),
+                branch: None,
+                dirty_count: 0,
+            },
+            cache: crate::status::StatusCache {
+                root: root.to_path_buf(),
+                db_path: root.join("db"),
+                db_bytes: 0,
+                wal_bytes: 0,
+            },
+            owner: None,
+            writer: crate::status::WriterStatus {
+                lock_held: false,
+                state: "free".into(),
+            },
+            sharing: crate::shared::SharingInfo {
+                state: "unavailable".into(),
+                family_id: None,
+                store: None,
+                note: None,
+            },
+            last_error: None,
+        }
+    }
+
+    /// A coordinator for one fake-adapter trial: everything points at `tmp`,
+    /// and `self_exe` is a fixture script standing in for `repoise index`.
+    fn test_run_context(
+        tmp: &Path,
+        repo: &Path,
+        revision: &str,
+        self_exe: &Path,
+        suite: Suite,
+    ) -> RunContext {
+        use crate::bench::preflight::{BridgeSource, Guidance};
+        RunContext {
+            self_exe: self_exe.to_path_buf(),
+            layout: Layout::create(&tmp.join("out"), "exp-setup-test").expect("layout"),
+            preflight: Preflight {
+                root: repo.to_path_buf(),
+                remote_identity: None,
+                snapshot_kind: "commit".into(),
+                revision_sha: revision.to_string(),
+                patch_file: None,
+                patch_hash: None,
+                node: tmp.join("node"),
+                node_version: "test".into(),
+                bridge: tmp.join("bridge"),
+                bridge_source: BridgeSource::Override,
+                runner: tmp.join("adapter"),
+                adapter_env_names: vec![],
+                credential_names: vec![],
+                embedding_endpoint_env: None,
+                embedding_api_key_env: None,
+                status: unused_status_view(repo),
+                config_hash: None,
+                guidance: Guidance {
+                    overlay_present: false,
+                    template_version: None,
+                    agents_md_hash: None,
+                },
+                warnings: vec![],
+            },
+            suite,
+            keep_workspaces: false,
+            adapter_env: vec![],
+            json: true,
+        }
+    }
+
+    /// The first slot of the frozen plan (the suite has one task, one
+    /// condition and one repetition), so the recorded facts line up with the
+    /// plan the scheduler would have walked.
+    fn first_trial(ctx: &RunContext) -> Trial {
+        let plan = crate::bench::plan::TrialPlan::new(&ctx.suite);
+        let mut trials = plan.trials(&ctx.suite);
+        assert_eq!(trials.len(), 1, "the test suite has exactly one slot");
+        trials.remove(0)
+    }
+
+    /// A stand-in for the coordinator's own executable: `repoise index
+    /// <workspace> --json` prints its JSON result on stdout, taken from a file
+    /// so no shell quoting is involved anywhere. When `spawned_marker` is
+    /// given, the fixture first records that it actually ran.
+    fn index_json_exec(dir: &Path, name: &str, spawned_marker: Option<&Path>) -> PathBuf {
+        const INDEX_JSON: &str = concat!(
+            "{\"generation_id\": 7, \"manifest_hash\": \"mh\", \"vectors_total\": 3, ",
+            "\"embedding\": {\"pending\": 0, \"failed\": 0}}"
+        );
+        let payload = dir.join("index.json");
+        fs::write(&payload, INDEX_JSON).expect("index json");
+        let mut unix_body = String::new();
+        let mut windows_body = String::new();
+        if let Some(marker) = spawned_marker {
+            unix_body.push_str(&format!("printf x > '{}'\n", marker.display()));
+            windows_body.push_str(&format!("type nul > \"{}\"\r\n", marker.display()));
+        }
+        unix_body.push_str(&format!("cat '{}'\n", payload.display()));
+        windows_body.push_str("type \"%~dp0index.json\"\r\n");
+        write_fixture(dir, name, &unix_body, &windows_body)
+    }
+
+    /// The trial record the report is built from.
+    fn trial_record(ctx: &RunContext, trial: &Trial) -> Value {
+        artifacts::read_json(&ctx.layout.trial_dir(&trial.trial_id).join("trial.json"))
+            .expect("trial record")
+    }
+
+    fn trial_grading(ctx: &RunContext, trial: &Trial) -> Value {
+        artifacts::read_json(&ctx.layout.trial_dir(&trial.trial_id).join("grading.json"))
+            .expect("grading record")
+    }
+
+    /// A setup timeout is a per-trial `infra_error` with a stable reason, the
+    /// agent is never launched, setup time is never charged to the agent
+    /// interval, the grading record stays censored, and the trial workspace is
+    /// cleaned up (which releases the scope lock the killed child held).
+    #[test]
+    fn run_trial_setup_timeout_never_launches_the_agent() {
+        let tmp = temp_dir_for("trial-setup-timeout");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).expect("repo dir");
+        let revision = make_git_repo(&repo);
+        let self_exe = write_fixture(
+            &tmp,
+            "stalled-index",
+            "sleep 30\n",
+            "ping -n 31 127.0.0.1 >nul\r\n",
+        );
+        let ctx = test_run_context(
+            &tmp,
+            &repo,
+            &revision,
+            &self_exe,
+            test_suite(&repo, "repoise", Some(800)),
+        );
+        let trial = first_trial(&ctx);
+        let started = Instant::now();
+        let outcome = ctx
+            .run_trial(&trial, 0, &AtomicBool::new(false))
+            .expect("the trial is recorded");
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.status, "infra_error");
+        assert_eq!(outcome.reason.as_deref(), Some("setup_timeout"));
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "a stalled setup must not hold the trial (took {elapsed:?})"
+        );
+
+        let record = trial_record(&ctx, &trial);
+        assert_eq!(record["status"], "infra_error");
+        assert_eq!(record["reason"], "setup_timeout");
+        // Setup keeps its own time and never charges the agent interval.
+        assert!(record["timings"]["setupMs"].as_u64().unwrap() >= 800);
+        assert_eq!(record["timings"]["agentMs"], Value::Null);
+        // The index never published anything, and no answer was graded.
+        assert_eq!(record["setup"]["indexMs"], Value::Null);
+        assert_eq!(record["completeness"], "partial");
+        assert_eq!(trial_grading(&ctx, &trial)["status"], "not_graded");
+        // No agent process was ever started for this trial, and the workspace
+        // the trial owned is gone.
+        assert!(!ctx.layout.adapter_dir(&trial.trial_id).exists());
+        assert!(!ctx.layout.workspace_path(&trial.trial_id).exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// An interrupt that lands during setup cancels the setup child and
+    /// records the trial with the setup reason: no agent process, `agentMs`
+    /// null, workspace cleaned up, run still interruptible (exit 4 path).
+    #[test]
+    fn run_trial_interrupt_during_setup_never_launches_the_agent() {
+        let tmp = temp_dir_for("trial-setup-interrupt");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).expect("repo dir");
+        let revision = make_git_repo(&repo);
+        let self_exe = write_fixture(
+            &tmp,
+            "stalled-index",
+            "sleep 30\n",
+            "ping -n 31 127.0.0.1 >nul\r\n",
+        );
+        let ctx = test_run_context(
+            &tmp,
+            &repo,
+            &revision,
+            &self_exe,
+            test_suite(&repo, "repoise", None),
+        );
+        let trial = first_trial(&ctx);
+        let interrupted = AtomicBool::new(true);
+        let started = Instant::now();
+        let outcome = ctx
+            .run_trial(&trial, 0, &interrupted)
+            .expect("the trial is recorded");
+        assert_eq!(outcome.status, "infra_error");
+        assert_eq!(outcome.reason.as_deref(), Some("setup_interrupted"));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "an interrupt that already landed must not wait for setup ({:?})",
+            started.elapsed()
+        );
+        let record = trial_record(&ctx, &trial);
+        assert_eq!(record["reason"], "setup_interrupted");
+        assert_eq!(record["timings"]["agentMs"], Value::Null);
+        // Nothing of the agent phase exists: no bridge directory, no
+        // workspace, and no grading of an answer that never happened.
+        assert!(!ctx.layout.adapter_dir(&trial.trial_id).exists());
+        assert!(!ctx.layout.workspace_path(&trial.trial_id).exists());
+        assert_eq!(trial_grading(&ctx, &trial)["status"], "not_graded");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A pre-set interrupt is never answered with new setup work either: the
+    /// fixture records that it ran, and the marker must not exist.
+    #[test]
+    fn run_trial_interrupt_before_setup_launches_no_setup_child() {
+        let tmp = temp_dir_for("trial-pre-setup-interrupt");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).expect("repo dir");
+        let revision = make_git_repo(&repo);
+        let self_exe = index_json_exec(&tmp, "fake-index", Some(&tmp.join("SPAWNED")));
+        let ctx = test_run_context(
+            &tmp,
+            &repo,
+            &revision,
+            &self_exe,
+            test_suite(&repo, "repoise", None),
+        );
+        let trial = first_trial(&ctx);
+        let outcome = ctx
+            .run_trial(&trial, 0, &AtomicBool::new(true))
+            .expect("the trial is recorded");
+        assert_eq!(outcome.reason.as_deref(), Some("setup_interrupted"));
+        let record = trial_record(&ctx, &trial);
+        // Asserted on the written report, not only on the returned outcome.
+        assert_eq!(record["reason"], "setup_interrupted");
+        assert!(
+            record["errors"][0]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no setup child was launched"),
+            "the record must say no setup work started: {record}"
+        );
+        assert!(
+            !tmp.join("SPAWNED").exists(),
+            "a pre-set interrupt must not start setup work at all"
+        );
+        assert!(!ctx.layout.adapter_dir(&trial.trial_id).exists());
+        assert!(!ctx.layout.workspace_path(&trial.trial_id).exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// An interrupt that arrives after a successful setup is caught by the
+    /// pre-agent re-check: the trial keeps the `interrupted` reason (never an
+    /// agent outcome) and no bridge is started.
+    #[test]
+    fn run_trial_interrupt_after_setup_starts_no_agent() {
+        let tmp = temp_dir_for("trial-post-setup-interrupt");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).expect("repo dir");
+        let revision = make_git_repo(&repo);
+        // A baseline condition does no index work, so the re-check is the
+        // guard under test rather than the setup child.
+        let self_exe = index_json_exec(&tmp, "fake-index", None);
+        let ctx = test_run_context(
+            &tmp,
+            &repo,
+            &revision,
+            &self_exe,
+            test_suite(&repo, "baseline", None),
+        );
+        let trial = first_trial(&ctx);
+        let outcome = ctx
+            .run_trial(&trial, 0, &AtomicBool::new(true))
+            .expect("the trial is recorded");
+        assert_eq!(outcome.status, "infra_error");
+        assert_eq!(outcome.reason.as_deref(), Some("interrupted"));
+        let record = trial_record(&ctx, &trial);
+        assert_eq!(record["reason"], "interrupted");
+        assert_eq!(record["timings"]["agentMs"], Value::Null);
+        assert!(!ctx.layout.adapter_dir(&trial.trial_id).exists());
+        assert!(!ctx.layout.workspace_path(&trial.trial_id).exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// A successful setup still parses and records the index result, so the
+    /// bounded path is exercised on its success side too: setup keeps its own
+    /// time, charges nothing to the agent interval, and the trial fails later
+    /// (the fake bridge cannot start) instead of in setup.
+    #[test]
+    fn run_trial_successful_setup_records_index_facts() {
+        let tmp = temp_dir_for("trial-setup-success");
+        let repo = tmp.join("repo");
+        fs::create_dir_all(&repo).expect("repo dir");
+        let revision = make_git_repo(&repo);
+        let self_exe = index_json_exec(&tmp, "fake-index", None);
+        let ctx = test_run_context(
+            &tmp,
+            &repo,
+            &revision,
+            &self_exe,
+            test_suite(&repo, "repoise", None),
+        );
+        let trial = first_trial(&ctx);
+        let outcome = ctx
+            .run_trial(&trial, 0, &AtomicBool::new(false))
+            .expect("the trial is recorded");
+        assert_eq!(outcome.status, "infra_error");
+        assert!(
+            !matches!(
+                outcome.reason.as_deref(),
+                Some("setup_timeout") | Some("setup_interrupted") | Some("index_build_failed")
+            ),
+            "setup must succeed (the fake bridge fails later), got {status}: {reason:?}",
+            status = outcome.status,
+            reason = outcome.reason
+        );
+        let record = trial_record(&ctx, &trial);
+        assert_eq!(record["status"], "infra_error");
+        assert_eq!(record["setup"]["indexGeneration"], 7);
+        assert_eq!(record["setup"]["indexManifestHash"], "mh");
+        assert_eq!(record["setup"]["vectors"], 3);
+        assert!(record["setup"]["indexMs"].as_u64().is_some());
+        assert!(record["timings"]["setupMs"].as_u64().is_some());
+        assert_eq!(record["timings"]["agentMs"], Value::Null);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
