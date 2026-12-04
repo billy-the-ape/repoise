@@ -367,17 +367,21 @@ spawned*:
   terminal SIGINT reaches only the coordinator, which owns cancellation and
   terminates the tree within one poll interval.
 
-One platform difference is documented rather than papered over. A Unix process
-group exists while any of its members lives, so a descendant of an
-*already-finished* index child is still reachable there; `taskkill /T` has to
-start from a live process, so on Windows a descendant that outlives a
-*successful* build is contained but not terminated: the capture stays bounded,
-is recorded as truncated, and the wait is capped by a short success grace
-(750 ms) rather than the full five seconds, because the build already succeeded
-and its diagnostic is discarded. Reaching that descendant would need a Windows
-job object, a much larger boundary than one `killpg` call, and `repoise index`
-forks nothing of its own, so the case needs a wrapper script to occur. Cancellation and timeout — where a stuck child actually lives — sweep
-while the direct child is unreaped and are terminated on both platforms.
+One boundary is documented rather than papered over: a descendant that
+outlives a *successful* build is contained but **not terminated, on any
+platform**. Both mechanisms need the direct child. `taskkill /T` walks from a
+live root and cannot find the tree once the child is reaped; a Unix group signal
+would arrive after the reap, where the group id may already be recycled, so this
+code never sends one (see `kill_setup_tree` for the exact invariant).
+Containment is therefore the drain grace: the capture stays bounded, is recorded
+as truncated, and the wait is capped by a short success grace (750 ms) rather
+than the full five seconds because the build already succeeded and its
+diagnostic is discarded. The descendant ends with its own work — `repoise index`
+forks nothing of its own, so the case needs a wrapper script to occur.
+Reaching it would need OS-level lifetime ownership (a Windows job object, a
+Linux `pidfd`), which is a much larger boundary than one `killpg` call.
+Cancellation and timeout — where a stuck child actually lives — kill the tree
+while the direct child is unreaped and terminate descendants on both platforms.
 
 Both pipes are drained while the child runs, so a chatty child cannot
 deadlock a full pipe, and only the final 256 KiB tail is kept. Capture is
@@ -399,11 +403,13 @@ The process semantics are covered offline by `cargo test -p repoise-core --lib
 bench::runner` (bounded success, pipe drain, timeout and interrupt, descendant
 tree termination, the drain grace, and the trial-level `setup_timeout` /
 `setup_interrupted` / `interrupted` records with no agent launch, censored
-grading and workspace cleanup). The descendant fixtures run on every platform
-the CI matrix builds; where the platforms genuinely differ (the success-path
-case above) the test asserts each platform's real guarantee instead of the
-nicer one. A descendant that escapes the process group entirely can only be
-constructed on Linux (`setsid`), so that one case is Linux-only.
+grading and workspace cleanup). The descendant fixtures run identically on every
+platform the CI matrix builds — the success-path one asserts containment
+(partial capture labelled truncated, a prompt return, a self-terminating
+survivor) rather than per-platform killing, because that is what the code
+actually guarantees everywhere. A descendant that escapes the process group
+entirely can only be constructed on Linux (`setsid`), so that one case is
+Linux-only.
 
 ## Server-side retrieval observation
 

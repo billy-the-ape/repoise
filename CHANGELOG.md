@@ -109,9 +109,10 @@ child end to end.
   no longer silently defeat the bound). Windows keeps the recorded-tree
   `taskkill /T`, and std's own `Child::kill` still guarantees the direct child
   dies when a sweep is unavailable. The group signal is sent while the child is
-  unreaped, so the process group is provably ours; descendants are reaped by
-  init. `libc` is now a Unix-only workspace dependency for that one call
-  (MIT/Apache-2.0, already in the lock through `fs2`).
+  unreaped — the only time the group is provably ours — and never after a reap,
+  where the id may already be recycled; descendants are reaped by init. `libc`
+  is now a Unix-only workspace dependency for that one call (MIT/Apache-2.0,
+  already in the lock through `fs2`).
 - The capture never joins its readers: after the tree is terminated the drains
   get a fixed 5-second grace, and if a process outside the tree still holds a
   pipe the bounded tail is returned and recorded as truncated. One escaped
@@ -127,11 +128,11 @@ child end to end.
   grace (Linux-only, `setsid`), and trial-level tests prove the recorded facts
   — no agent launch, no adapter directory, `agentMs` null, setup time never
   charged to the agent interval, censored grading, and workspace removal. The
-  success-path descendant case asserts each platform's real guarantee: EOF on
-  Unix, and on Windows a bounded capture recorded as truncated behind a short
-  success grace (750 ms, not the full five) because the build already
-  succeeded, where `taskkill /T` cannot reach a descendant of an
-  already-reaped child.
+  success-path descendant case asserts the same guarantee on every platform —
+  a bounded capture recorded as truncated, a prompt return on a 750 ms success
+  grace rather than the full five, and a self-terminating survivor — because
+  nothing may reach a descendant of an already-reaped child once group ownership
+  can no longer be proved.
   Fixtures are script files, so no `cmd /c` quoting, `timeout.exe` stdin
   dependence or PowerShell use remains.
 

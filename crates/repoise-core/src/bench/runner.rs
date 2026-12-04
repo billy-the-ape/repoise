@@ -62,16 +62,12 @@ const MAX_SETUP_DIAGNOSTIC_BYTES: u64 = 256 * 1024;
 const SETUP_DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// How often the setup capture is polled inside its drain grace.
 const SETUP_DRAIN_POLL: Duration = Duration::from_millis(50);
-/// How long the setup pipes may close on their own before the capture sweeps
-/// the setup child's process tree. Every inherited pipe closes at process
-/// death, so a healthy capture never waits this long; the settle only exists
-/// so a lingering descendant is taken out promptly instead of at the end of
-/// the grace.
-const SETUP_DRAIN_SETTLE: Duration = Duration::from_millis(250);
 /// Grace used when the setup child succeeded and its pipes still will not
 /// close. The result is already known and the success diagnostic is discarded,
-/// so waiting the full `SETUP_DRAIN_GRACE` would only tax the experiment: one
-/// settle plus a sweep attempt, then the truncated tail is reported as-is.
+/// so waiting the full `SETUP_DRAIN_GRACE` would only tax the experiment: the
+/// truncated tail is reported after this much time instead. A descendant that
+/// outlived a *successful* build is contained for this long and never
+/// terminated, on every platform (see `kill_setup_tree` for why).
 const SETUP_SUCCESS_DRAIN: Duration = Duration::from_millis(750);
 /// The `schemaVersion` value of summarized audit documents and mode records.
 const AUDIT_SCHEMA_VERSION: u64 = 1;
@@ -1369,12 +1365,15 @@ mod setup_process_group {
 /// outlived the index child (a wrapper script, a helper process), never for a
 /// broad process-name kill.
 ///
-/// The two mechanisms differ once the direct child is gone: a process group
-/// exists while any member lives, so the group signal still reaches
-/// descendants, while `taskkill /T` needs its starting process to be alive and
-/// cannot reach a descendant of an already-reaped child. That is why the kill
-/// runs while the child is unreaped (see `force_kill_setup_child`) and why the
-/// drain grace is the platform-independent backstop.
+/// Invariant: **the direct child must be terminated but not yet reaped** when
+/// this runs, and `force_kill_setup_child` is its only caller. That is what
+/// makes the Unix target provably our own group (a group is only ever signalled
+/// while its leader still holds it), and on Windows it is what lets `taskkill
+/// /T` find the tree at all, since it walks from a live root. A group id can be
+/// recycled once its last member dies, so this function deliberately never
+/// signals after a reap: a descendant of an already-reaped child is therefore
+/// **not** terminated, on any platform, and the drain grace is the
+/// platform-independent backstop for the pipes it still holds.
 fn kill_setup_tree(pid: u32) {
     #[cfg(unix)]
     let _ = setup_process_group::kill_group(pid);
@@ -1453,36 +1452,22 @@ fn drain_setup_pipe(pipe: impl Read + Send + 'static, sink: Arc<SetupPipe>) {
 /// `grace` in total to reach EOF.
 ///
 /// A terminated process tree closes every inherited pipe, so the drains finish
-/// within one poll. When they do not, something outside the terminated tree
-/// still holds a pipe: after `SETUP_DRAIN_SETTLE` `sweep` gets a chance to
-/// take that process out (the same tree kill the caller already ran, or the
-/// first one when the direct child exited by itself but left a descendant
-/// holding the pipes), and the remaining grace waits for the reopened EOF.
-/// The grace is never exceeded and never extended (a successful build passes
-/// the shorter `SETUP_SUCCESS_DRAIN`): if a pipe is still open
-/// when it expires the partial tail is returned and marked truncated, because
-/// joining the readers instead would let a single escaped process turn the
-/// bounded setup deadline into an unbounded wait — the exact failure this wait
-/// exists to prevent. That partial outcome is also the documented Windows
-/// result for a descendant of an already-reaped child, which no Windows tree
-/// kill can reach (`kill_setup_tree`). Any reader left running ends when its
+/// within one poll. When they do not, a process outside the terminated tree
+/// still holds a pipe and nothing here can reach it (see `kill_setup_tree`), so
+/// the only honest outcomes are the grace and the truncated tail: the grace is
+/// never exceeded and never extended (a successful build passes the shorter
+/// `SETUP_SUCCESS_DRAIN`), and when it expires the partial capture is returned
+/// and marked truncated. Joining the readers instead would let a single escaped
+/// process turn the bounded setup deadline into an unbounded wait — the exact
+/// failure this wait exists to prevent. Any reader left running ends when its
 /// pipe closes.
 fn collect_setup_output(
     stdout: &Arc<SetupPipe>,
     stderr: &Arc<SetupPipe>,
     grace: Duration,
-    sweep: impl FnOnce(),
 ) -> SetupOutput {
     let deadline = Instant::now() + grace;
-    let sweep_at = Instant::now() + SETUP_DRAIN_SETTLE;
     let pipes = [stdout, stderr];
-    while !pipes_drained(pipes) {
-        if Instant::now() >= sweep_at {
-            sweep();
-            break;
-        }
-        std::thread::sleep(SETUP_DRAIN_POLL);
-    }
     while !pipes_drained(pipes) && Instant::now() < deadline {
         std::thread::sleep(SETUP_DRAIN_POLL);
     }
@@ -1533,14 +1518,13 @@ fn wait_setup_child(
         }
     };
     match wait {
-        // The direct child is reaped, but a descendant may have outlived it
-        // and still hold the inherited pipes: the collector sweeps the tree
-        // when that keeps the capture open.
         Ok(status) => {
-            // A successful build is not held by a descendant's pipe: the sweep
-            // after the settle closes the pipes wherever the platform can (see
-            // `kill_setup_tree` for where it cannot), and elsewhere the short
-            // success grace reports the truncated tail promptly.
+            // A descendant may have outlived the child and still hold the
+            // inherited pipes, and it cannot be reached any more: the direct
+            // child is reaped, so its group is no longer provably ours. A
+            // successful build is not worth waiting for on that account — its
+            // result is known and its diagnostic discarded — so it drains only
+            // briefly and the tail is reported truncated.
             let grace = if status.success() {
                 SETUP_SUCCESS_DRAIN
             } else {
@@ -1548,18 +1532,16 @@ fn wait_setup_child(
             };
             Ok(SetupChild {
                 status,
-                output: collect_setup_output(&stdout, &stderr, grace, || {
-                    kill_setup_tree(child.id());
-                }),
+                output: collect_setup_output(&stdout, &stderr, grace),
             })
         }
         Err(failure) => {
             force_kill_setup_child(child);
             // The tree is gone, so every pipe it held is closed and the drains
             // finish; the (possibly partial) capture comes back for bounded
-            // diagnostics. No further sweep here: the direct child has been
-            // reaped, so the process group is no longer provably ours.
-            let output = collect_setup_output(&stdout, &stderr, SETUP_DRAIN_GRACE, || {});
+            // diagnostics. No further tree kill here: the direct child has just
+            // been reaped, so its group is no longer provably ours.
+            let output = collect_setup_output(&stdout, &stderr, SETUP_DRAIN_GRACE);
             Err((failure, output))
         }
     }
@@ -2764,17 +2746,34 @@ mod tests {
     /// child is still a live process, so the Windows fixture is short enough to
     /// expire by itself while still outliving the drain grace.
     fn heartbeat_fixture(dir: &Path) -> PathBuf {
+        heartbeat_fixture_ticks(dir, 60, 10, "tick")
+    }
+
+    /// The heartbeat descendant: one marker tick and one stdout line per second,
+    /// for at most `unix_ticks` (sh) / `windows_ticks` (cmd) ticks. The lifetime
+    /// is part of the fixture contract: the cancel/timeout cases need a heartbeat
+    /// that would outlive the kill unless the kill works, and the success case
+    /// needs one that ends by itself so a documented containment gap cannot
+    /// become a leaked process in the suite.
+    fn heartbeat_fixture_ticks(
+        dir: &Path,
+        unix_ticks: u32,
+        windows_ticks: u32,
+        name: &str,
+    ) -> PathBuf {
         let marker = dir.join("marker.txt");
         write_fixture(
             dir,
-            "tick",
+            name,
             &format!(
-                "i=0\nwhile [ \"$i\" -lt 60 ]; do printf 'tick\\n' >> '{marker}'; \
+                "i=0\nwhile [ \"$i\" -lt {unix_ticks} ]; do printf 'tick\\n' >> '{marker}'; \
                  printf 'tick\\n'; i=$((i+1)); sleep 1; done\n",
                 marker = marker.display()
             ),
-            "set /a n=0\r\n:loop\r\nset /a n+=1\r\nif %n% gtr 10 exit /b 0\r\n\
-             >>\"%~dp0marker.txt\" echo tick\r\necho tick\r\nping -n 2 127.0.0.1 >nul\r\ngoto loop\r\n",
+            &format!(
+                "set /a n=0\r\n:loop\r\nset /a n+=1\r\nif %n% gtr {windows_ticks} exit /b 0\r\n\
+                 >>\"%~dp0marker.txt\" echo tick\r\necho tick\r\nping -n 2 127.0.0.1 >nul\r\ngoto loop\r\n"
+            ),
         )
     }
 
@@ -2798,18 +2797,21 @@ mod tests {
         )
     }
 
-    /// A setup child that *finishes* while a descendant keeps its pipes open.
+    /// A setup child that *finishes* while a descendant keeps its pipes open for
+    /// a few more seconds. The descendant is deliberately short-lived: nothing
+    /// terminates it (see `kill_setup_tree`), so the fixture has to end by itself.
     fn finishes_with_heartbeat_fixture(dir: &Path) -> PathBuf {
-        let heartbeat = heartbeat_fixture(dir);
+        let heartbeat = heartbeat_fixture_ticks(
+            dir,
+            SUCCESS_LINGERING_TICKS,
+            SUCCESS_LINGERING_TICKS,
+            "tickshort",
+        );
         write_fixture(
             dir,
             "finishes-with-heartbeat",
-            &format!(
-                "'{}' & echo setup-child-ready\nsleep 1\n",
-                heartbeat.display()
-            ),
-            "start \"\" /b cmd /c \"%~dp0tick.bat\"\r\necho setup-child-ready\r\n\
-             ping -n 3 127.0.0.1 >nul\r\n",
+            &format!("'{}' & echo setup-child-ready\n", heartbeat.display()),
+            "start \"\" /b cmd /c \"%~dp0tickshort.bat\"\r\necho setup-child-ready\r\n",
         )
     }
 
@@ -2941,18 +2943,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Seconds a lingering descendant keeps ticking after a successful build;
+    /// comfortably longer than `SETUP_SUCCESS_DRAIN` and self-terminating.
+    const SUCCESS_LINGERING_TICKS: u32 = 6;
+
     /// A setup child that finishes while a descendant still holds its pipes must
-    /// not decide when the capture ends: the wait returns promptly and the
-    /// capture admits anything it could not read.
+    /// not decide when the capture ends: the wait returns on the success grace
+    /// and the capture admits what it could not read.
     ///
-    /// The two platforms then differ by mechanism, and this test pins each
-    /// platform's real guarantee rather than the nicer one. Unix signals the
-    /// *process group*, which exists while any member lives, so the descendant
-    /// is taken out and the pipes reach EOF. Windows' `taskkill /T` walks the
-    /// tree from a live parent, so a descendant of an already-reaped child is
-    /// unreachable: the capture stays partial (documented in `docs/bench.md`),
-    /// and what the coordinator still guarantees is that the wait never grew
-    /// and that the recorded diagnostic admits it is incomplete.
+    /// Nothing terminates that descendant, **on either platform**: the direct
+    /// child is already reaped, so its Unix process group is no longer provably
+    /// ours (signalling it would mean betting on an unrecycled pid) and Windows'
+    /// `taskkill /T` could not find the tree at all. So the guarantee is the same
+    /// everywhere — a prompt return bounded by `SETUP_SUCCESS_DRAIN`, a partial
+    /// capture labelled truncated, and a descendant that ends with its own
+    /// bounded lifetime — and the fixture is built to that contract so a
+    /// documented containment gap cannot turn into a leaked process.
     #[test]
     fn setup_child_success_does_not_wait_for_a_lingering_descendant() {
         let dir = temp_dir_for("setup-tree-success");
@@ -2967,59 +2973,50 @@ mod tests {
         let elapsed = started.elapsed();
         let done = result.expect("a finished child is a success");
         assert!(done.status.success());
-        assert!(String::from_utf8_lossy(&done.output.stdout).contains("setup-child-ready"));
+        assert!(
+            String::from_utf8_lossy(&done.output.stdout).contains("setup-child-ready"),
+            "the child's own output is still captured"
+        );
         assert!(
             elapsed < Duration::from_secs(3),
-            "a finished child must not pay the full drain grace for its \
+            "a finished child must not pay the failure drain grace for its \
              descendant's pipe (returned in {elapsed:?})"
         );
-        #[cfg(unix)]
-        {
-            assert!(
-                done.output.drained,
-                "the process-group sweep must close the lingering descendant's \
-                 pipe (captured {} bytes)",
-                done.output.stdout.len()
-            );
-            let ticks = heartbeat_ticks(&dir);
-            std::thread::sleep(Duration::from_millis(2_500));
-            assert_eq!(
-                heartbeat_ticks(&dir),
-                ticks,
-                "the heartbeat descendant outlived the successful setup"
-            );
-        }
-        #[cfg(windows)]
-        {
-            assert!(
-                !done.output.drained,
-                "Windows documents this case as a partial capture (captured {} bytes)",
-                done.output.stdout.len()
-            );
-            assert!(
-                done.output.diagnostic().contains("truncated"),
-                "a partial capture must be recorded as partial"
-            );
-            // The residual Windows case stays bounded by the fixture's own tick
-            // cap: assert the survivor really does stop, so a documented gap
-            // never becomes a leaked process either.
-            let mut plateau = false;
-            let mut previous = heartbeat_ticks(&dir);
-            let deadline = Instant::now() + Duration::from_secs(25);
-            while Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1_500));
-                let now = heartbeat_ticks(&dir);
-                if now == previous {
-                    plateau = true;
-                    break;
-                }
-                previous = now;
+        assert!(
+            !done.output.drained,
+            "the descendant holds the pipes here, so the capture must be reported \
+             partial (captured {} bytes)",
+            done.output.stdout.len()
+        );
+        assert!(
+            done.output.diagnostic().contains("truncated"),
+            "a partial capture must be recorded as partial"
+        );
+        // Containment, not termination: the survivor must stop with its own
+        // bounded lifetime, never with the trial.
+        let mut plateau = false;
+        let mut previous = heartbeat_ticks(&dir);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1_500));
+            let now = heartbeat_ticks(&dir);
+            if now == previous {
+                plateau = true;
+                break;
             }
-            assert!(
-                plateau,
-                "the surviving heartbeat must stop within its own bounded lifetime"
-            );
+            previous = now;
         }
+        assert!(
+            plateau,
+            "the lingering descendant never stopped ticking ({} bytes so far)",
+            heartbeat_ticks(&dir)
+        );
+        assert!(
+            heartbeat_ticks(&dir) < u64::from(SUCCESS_LINGERING_TICKS) * 16,
+            "the fixture is bounded, so a much larger marker means the descendant \
+             outlived its own lifetime ({} bytes)",
+            heartbeat_ticks(&dir)
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3444,8 +3441,9 @@ mod tests {
             .run_trial(&trial, 0, &AtomicBool::new(true))
             .expect("the trial is recorded");
         assert_eq!(outcome.reason.as_deref(), Some("setup_interrupted"));
-        assert_eq!(trial_record(&ctx, &trial)["reason"], "setup_interrupted");
         let record = trial_record(&ctx, &trial);
+        // Asserted on the written report, not only on the returned outcome.
+        assert_eq!(record["reason"], "setup_interrupted");
         assert!(
             record["errors"][0]
                 .as_str()
