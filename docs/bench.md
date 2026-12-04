@@ -372,10 +372,11 @@ group exists while any of its members lives, so a descendant of an
 *already-finished* index child is still reachable there; `taskkill /T` has to
 start from a live process, so on Windows a descendant that outlives a
 *successful* build is contained but not terminated: the capture stays bounded,
-is recorded as truncated and the wait stays short. Reaching it would need a
-Windows job object, which is a much larger boundary than one `killpg` call, and
-`repoise index` forks nothing of its own, so the case needs a wrapper script to
-occur. Cancellation and timeout — where a stuck child actually lives — sweep
+is recorded as truncated, and the wait is capped by a short success grace
+(750 ms) rather than the full five seconds, because the build already succeeded
+and its diagnostic is discarded. Reaching that descendant would need a Windows
+job object, a much larger boundary than one `killpg` call, and `repoise index`
+forks nothing of its own, so the case needs a wrapper script to occur. Cancellation and timeout — where a stuck child actually lives — sweep
 while the direct child is unreaped and are terminated on both platforms.
 
 Both pipes are drained while the child runs, so a chatty child cannot

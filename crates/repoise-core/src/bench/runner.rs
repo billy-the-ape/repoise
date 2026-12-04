@@ -68,6 +68,11 @@ const SETUP_DRAIN_POLL: Duration = Duration::from_millis(50);
 /// so a lingering descendant is taken out promptly instead of at the end of
 /// the grace.
 const SETUP_DRAIN_SETTLE: Duration = Duration::from_millis(250);
+/// Grace used when the setup child succeeded and its pipes still will not
+/// close. The result is already known and the success diagnostic is discarded,
+/// so waiting the full `SETUP_DRAIN_GRACE` would only tax the experiment: one
+/// settle plus a sweep attempt, then the truncated tail is reported as-is.
+const SETUP_SUCCESS_DRAIN: Duration = Duration::from_millis(750);
 /// The `schemaVersion` value of summarized audit documents and mode records.
 const AUDIT_SCHEMA_VERSION: u64 = 1;
 /// The `source` label of summarized audit documents and mode records.
@@ -1453,7 +1458,8 @@ fn drain_setup_pipe(pipe: impl Read + Send + 'static, sink: Arc<SetupPipe>) {
 /// take that process out (the same tree kill the caller already ran, or the
 /// first one when the direct child exited by itself but left a descendant
 /// holding the pipes), and the remaining grace waits for the reopened EOF.
-/// The grace is never exceeded and never extended: if a pipe is still open
+/// The grace is never exceeded and never extended (a successful build passes
+/// the shorter `SETUP_SUCCESS_DRAIN`): if a pipe is still open
 /// when it expires the partial tail is returned and marked truncated, because
 /// joining the readers instead would let a single escaped process turn the
 /// bounded setup deadline into an unbounded wait — the exact failure this wait
@@ -1530,12 +1536,23 @@ fn wait_setup_child(
         // The direct child is reaped, but a descendant may have outlived it
         // and still hold the inherited pipes: the collector sweeps the tree
         // when that keeps the capture open.
-        Ok(status) => Ok(SetupChild {
-            status,
-            output: collect_setup_output(&stdout, &stderr, SETUP_DRAIN_GRACE, || {
-                kill_setup_tree(child.id());
-            }),
-        }),
+        Ok(status) => {
+            // A successful build is not held by a descendant's pipe: the sweep
+            // after the settle closes the pipes wherever the platform can (see
+            // `kill_setup_tree` for where it cannot), and elsewhere the short
+            // success grace reports the truncated tail promptly.
+            let grace = if status.success() {
+                SETUP_SUCCESS_DRAIN
+            } else {
+                SETUP_DRAIN_GRACE
+            };
+            Ok(SetupChild {
+                status,
+                output: collect_setup_output(&stdout, &stderr, grace, || {
+                    kill_setup_tree(child.id());
+                }),
+            })
+        }
         Err(failure) => {
             force_kill_setup_child(child);
             // The tree is gone, so every pipe it held is closed and the drains
@@ -2953,8 +2970,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&done.output.stdout).contains("setup-child-ready"));
         assert!(
             elapsed < Duration::from_secs(3),
-            "a finished child must not be held by its descendant's pipe \
-             (returned in {elapsed:?})"
+            "a finished child must not pay the full drain grace for its \
+             descendant's pipe (returned in {elapsed:?})"
         );
         #[cfg(unix)]
         {

@@ -128,8 +128,10 @@ child end to end.
   — no agent launch, no adapter directory, `agentMs` null, setup time never
   charged to the agent interval, censored grading, and workspace removal. The
   success-path descendant case asserts each platform's real guarantee: EOF on
-  Unix, a bounded capture recorded as truncated on Windows, where
-  `taskkill /T` cannot reach a descendant of an already-reaped child.
+  Unix, and on Windows a bounded capture recorded as truncated behind a short
+  success grace (750 ms, not the full five) because the build already
+  succeeded, where `taskkill /T` cannot reach a descendant of an
+  already-reaped child.
   Fixtures are script files, so no `cmd /c` quoting, `timeout.exe` stdin
   dependence or PowerShell use remains.
 
