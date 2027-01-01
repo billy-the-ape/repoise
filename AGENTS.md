@@ -94,7 +94,13 @@ registry packing and staging still invoke real npm, never pnpm. Pin and justify
 dependencies; review licenses, native assets and supported targets. Use explicit
 error handling and contextual errors; avoid panics for normal input/I/O failures.
 Minimize unsafe code; document safety invariants and isolate unavoidable FFI
-boundaries. Do not block async executors with CPU-heavy parsing/inference; use
+boundaries. The workspace lint is `unsafe_code = deny` (not `forbid`) for
+exactly one reviewed exception: the benchmark setup child's process-group kill
+(`setup_process_group` in `crates/repoise-core/src/bench/runner.rs`,
+`libc::killpg` behind a local `#![allow(unsafe_code)]`), which lets the bounded
+setup kill reach the index child's whole process tree. Keep any future
+exception in that shape: one `deny`-level lint, a local `allow`, a documented
+safety invariant. Do not block async executors with CPU-heavy parsing/inference; use
 bounded worker scheduling. Keep the application workspace Cargo.lock committed and
 use locked builds. Test behavioral risks such as stale reads, containment, partial
 publication and cache compatibility. For documentation-only changes, validate links,

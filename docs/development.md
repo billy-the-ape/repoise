@@ -26,7 +26,11 @@ On Windows use `./scripts/check.ps1`, `./scripts/build.ps1` and
 `./target/release/repoise.exe` in PowerShell. The wrappers work from any current directory.
 Checks enforce formatting, Clippy without warnings, workspace tests and rustdoc without warnings.
 Cargo.lock is committed; builds/tests use `--locked`. Workspace crates inherit package metadata
-and lints. Unsafe code is forbidden until an explicitly reviewed boundary requires a policy change.
+and lints. `unsafe_code` is denied workspace-wide; the one reviewed boundary is the benchmark
+setup child's process-group kill (`setup_process_group` in
+`crates/repoise-core/src/bench/runner.rs`), where that module locally `allow`s the lint for a
+single `libc::killpg` call with a documented safety invariant. Any future exception takes the
+same shape: one `deny`-level lint, a local `allow`, and a stated invariant.
 Use idiomatic ownership, explicit error propagation and bounded work; do not add async runtimes
 or micro-optimizations until a feature and measurements require them. Code chunking relies on
 the pinned, offline tree-sitter TypeScript/TSX and JavaScript/JSX grammars; new grammars

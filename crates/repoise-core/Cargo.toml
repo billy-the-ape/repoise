@@ -19,5 +19,10 @@ tree-sitter-language.workspace = true
 tree-sitter-typescript.workspace = true
 tree-sitter-javascript.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# Process-group separation and group kill for the bounded, cancellable
+# benchmark setup child (src/bench/runner.rs, `setup_process_group`).
+libc.workspace = true
+
 [lints]
 workspace = true
